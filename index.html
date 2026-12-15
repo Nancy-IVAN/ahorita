@@ -630,6 +630,17 @@
     .hidden { display: none !important; }
     .empty-state { text-align: center; padding: 30px 18px; color: var(--muted); }
     .empty-state .big-ico { font-size: 38px; margin-bottom: 8px; }
+    .header-actions { display: flex; gap: 8px; align-items: center; }
+    .notification-btn {
+      width: 38px;
+      height: 38px;
+      border-radius: 13px;
+      border: 1px solid rgba(255, 255, 255, 0.3);
+      background: rgba(255, 255, 255, 0.2);
+      color: #fff;
+      font-size: 16px;
+      backdrop-filter: blur(8px);
+    }
   </style>
 </head>
 <body>
@@ -689,7 +700,10 @@
           <div class="greeting-sub" id="todayDateText">Hoy</div>
           <div class="greeting-name" id="headerGreeting">Hola</div>
         </div>
-        <button id="logoutBtn" class="avatar-btn" type="button">Cerrar sesión</button>
+        <div class="header-actions">
+          <button id="notificationBtn" class="notification-btn" type="button" title="Activar alarmas">🔔</button>
+          <button id="logoutBtn" class="avatar-btn" type="button">Cerrar sesión</button>
+        </div>
       </div>
 
       <div class="hero-progress">
@@ -898,6 +912,7 @@
       currentUser: null,
       users: {}
     };
+    if (!state.notified) state.notified = {};
 
     let authMode = "register";
     let activeScreen = "screenAgenda";
@@ -922,6 +937,113 @@
       t.classList.add("show");
       clearTimeout(window.__toastTimer);
       window.__toastTimer = setTimeout(() => t.classList.remove("show"), 2300);
+    }
+
+    function playAlarm() {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const notes = [880, 660, 880];
+        notes.forEach((frequency, index) => {
+          const oscillator = ctx.createOscillator();
+          const gain = ctx.createGain();
+          oscillator.frequency.value = frequency;
+          oscillator.type = "sine";
+          gain.gain.setValueAtTime(0.0001, ctx.currentTime + index * 0.18);
+          gain.gain.exponentialRampToValueAtTime(0.18, ctx.currentTime + index * 0.18 + 0.02);
+          gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + index * 0.18 + 0.15);
+          oscillator.connect(gain);
+          gain.connect(ctx.destination);
+          oscillator.start(ctx.currentTime + index * 0.18);
+          oscillator.stop(ctx.currentTime + index * 0.18 + 0.16);
+        });
+        setTimeout(() => ctx.close(), 1000);
+      } catch (_) {}
+    }
+
+    async function requestNotificationPermission() {
+      if (!("Notification" in window)) {
+        showToast("Este navegador no admite notificaciones");
+        return false;
+      }
+      let permission = Notification.permission;
+      if (permission === "default") {
+        permission = await Notification.requestPermission();
+      }
+      updateNotificationButton();
+      if (permission === "granted") {
+        showToast("🔔 Alarmas activadas");
+        return true;
+      }
+      showToast("Permite las notificaciones en el navegador");
+      return false;
+    }
+
+    function updateNotificationButton() {
+      const button = $("notificationBtn");
+      if (!button) return;
+      if (!("Notification" in window)) {
+        button.textContent = "🔕";
+        button.title = "Notificaciones no disponibles";
+      } else if (Notification.permission === "granted") {
+        button.textContent = "🔔";
+        button.title = "Alarmas activadas";
+      } else if (Notification.permission === "denied") {
+        button.textContent = "🔕";
+        button.title = "Notificaciones bloqueadas";
+      } else {
+        button.textContent = "🔔";
+        button.title = "Activar alarmas";
+      }
+    }
+
+    $("notificationBtn").onclick = requestNotificationPermission;
+
+    function fireTaskAlarm(task) {
+      const title = "Ahorita — " + task.title;
+      const body = task.time ? "Es hora: " + task.time : "Tienes una tarea pendiente";
+      playAlarm();
+      showToast("⏰ " + task.title);
+
+      if ("Notification" in window && Notification.permission === "granted") {
+        try {
+          const notification = new Notification(title, {
+            body,
+            icon: "data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 rx=%2222%22 fill=%22%234f46e5%22/><text x=%2250%22 y=%2268%22 font-size=%2260%22 text-anchor=%22middle%22 fill=%22white%22 font-family=%22Arial%22>A</text></svg>",
+            tag: task.id
+          });
+          notification.onclick = () => {
+            window.focus();
+            notification.close();
+          };
+        } catch (_) {}
+      }
+    }
+
+    function checkTaskAlarms() {
+      const data = getUserData();
+      if (!data) return;
+
+      const now = new Date();
+      const hhmm = String(now.getHours()).padStart(2, "0") + ":" +
+        String(now.getMinutes()).padStart(2, "0");
+      const dateKey = now.getFullYear() + "-" +
+        String(now.getMonth() + 1).padStart(2, "0") + "-" +
+        String(now.getDate()).padStart(2, "0");
+      const dayKey = ["D", "L", "M", "X", "J", "V", "S"][now.getDay()];
+
+      data.tasks.forEach((task) => {
+        if (!task.time || task.completed || task.time !== hhmm) return;
+        if (task.dueDate && task.dueDate !== dateKey) return;
+        if ((task.days || []).length && !task.days.includes(dayKey)) return;
+
+        const key = task.id + "|" + dateKey + "|" + hhmm;
+        if (state.notified[key]) return;
+        state.notified[key] = true;
+        save();
+        fireTaskAlarm(task);
+      });
     }
 
     function escapeHtml(str) {
@@ -1467,6 +1589,9 @@
       $("taskModal").classList.remove("open");
       render();
       showToast("Guardado en tu agenda ✓");
+      if (data.tasks[0].time) {
+        requestNotificationPermission();
+      }
     };
 
     // Categorías
@@ -1536,6 +1661,9 @@
 
     renderPickers();
     render();
+    updateNotificationButton();
+    checkTaskAlarms();
+    setInterval(checkTaskAlarms, 15000);
     setTimeout(() => {
       $("splashScreen").classList.add("hide");
       setTimeout(() => $("splashScreen").remove(), 450);
